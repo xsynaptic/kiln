@@ -11,7 +11,6 @@
 \* Models src/gatekeeper/pr-views.ts
 \* Models contracts/detached.md
 \* Models contracts/attended.md
-\* Sync commit d41a658
 EXTENDS Naturals
 
 \* Bounds the search; a bead past this many launches stops being dispatched
@@ -359,6 +358,13 @@ AHumanRunsGateCheck ==
     /\ prGate' = "resolved"
     /\ UNCHANGED <<sessionPr, free, aborts, sinceHuman, status, holder, parks, pr, needsHuman, run, launches>>
 
+\* bd close by hand, while the bead's PR gate is still open
+AHumanClosesTheBead ==
+    /\ prGate = "open"
+    /\ status # "closed"
+    /\ status' = "closed"
+    /\ UNCHANGED <<sessionPr, free, aborts, sinceHuman, holder, prGate, parks, pr, needsHuman, run, launches>>
+
 \* Closed, or still ready once the search bound stops dispatch
 Done ==
     /\ status = "closed" \/ (Ready /\ launches = MaxLaunches)
@@ -391,6 +397,7 @@ Next ==
     \/ AHumanClosesThePrUnmerged
     \/ AHumanResolvesAPark
     \/ AHumanRunsGateCheck
+    \/ AHumanClosesTheBead
     \/ Done
 
 Spec == Init /\ [][Next]_vars

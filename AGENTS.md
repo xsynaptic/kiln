@@ -6,6 +6,7 @@ Kiln is developed in host sessions in this checkout. No agent loop runs on kiln 
 
 - `pnpm check` reports, `pnpm fix` mutates. Run `fix` once after a chunk of work, not after every edit
 - `check` is green end to end, so anything it reports is yours
+- Before creating a file or adding an import between the directories of `src/`, run `pnpm exec fallow guard <files>`; it prints what that path may import and which rules apply
 - `pnpm test:integration` (against the installed `bd`) and `pnpm check-models` (TLA+ through Docker) stay out of `check`; run them when a change touches what they cover
 - Before changing a source file, `grep -rl <path> verify/` shows whether a formal model names it and needs updating too
 - `dist/` mirrors `src/`, because modules find the package root and the guest scripts (`wrapup-hook.mjs`, `kiln-gate.mjs`) by relative path

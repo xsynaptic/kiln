@@ -13,6 +13,14 @@ interface CheckResult {
   output?: string;
 }
 
+interface ExpressionRow {
+  count: number;
+  end: number;
+  label: string;
+  module: string;
+  start: number;
+}
+
 interface TlcRun {
   cfg: Array<string>;
   flags?: Array<string>;
@@ -25,13 +33,21 @@ const modelsDirectory = import.meta.dirname;
 const composeArguments = ["compose", "-f", path.join(modelsDirectory, "compose.yaml")];
 
 const tlcExitCode = {
+  deadlock: 11,
   holds: 0,
   invariantBroken: 12,
   propertyBroken: 13,
 } as const;
 
 const coverageRowPattern = /^<(\w+) line [^>]*>: \d+:(\d+)$/gm;
+const expressionRowPattern = /^\s+\|*line (\d+), col (\d+) to line (\d+), col (\d+) of module (\w+): (\d+)$/gm;
+// A property's coverage block reads 0 even when nothing is wrong, because TLC skips the `vars` in `[][A]_vars` whenever `A` holds
+// Only a property's header ends without counts, so this leaves the actions' blocks alone
+const propertyCoveragePattern = /^<Action line [^>]*>\n(?: +\|*line .*\n)*/gm;
 const coverageHeader = "The coverage statistics at";
+// TLC pretty-prints a long value across lines, with a space inside the brackets
+const contractSizePattern = /<<\s*"contract",\s*(\d+)\s*>>/;
+const reachedPattern = /<<\s*"reached",/g;
 // Progress lines repeat this phrase with thousands separators; only the final summary starts a line
 const finalCountPattern = /^\d+ states generated, (\d+) distinct states found/m;
 
@@ -54,6 +70,7 @@ function runTlc(runDirectory: string, { cfg, flags = [], label, model, module }:
       "1",
       "-fp",
       "0",
+      // The models mount is read-only, so the files TLC writes stay in the container
       "-metadir",
       "/tmp/tlc",
       ...flags,
@@ -67,19 +84,26 @@ function runTlc(runDirectory: string, { cfg, flags = [], label, model, module }:
   if (result.error) throw result.error;
 
   const output = `${result.stdout}${result.stderr}`;
+  const { status } = result;
 
-  if (result.status === tlcExitCode.holds) return { output, verdict: "holds" } as const;
-  if (result.status === tlcExitCode.invariantBroken || result.status === tlcExitCode.propertyBroken) {
-    return { output, verdict: "breaks" } as const;
+  if (status === tlcExitCode.holds) return { output, status, verdict: "holds" } as const;
+  if (status === tlcExitCode.invariantBroken || status === tlcExitCode.propertyBroken) {
+    return { output, status, verdict: "breaks" } as const;
   }
 
-  return { output, verdict: "error" } as const;
+  return { output, status, verdict: "error" } as const;
 }
 
-function getToolError(model: string, label: string, output: string): CheckResult {
+function getToolError(
+  model: string,
+  label: string,
+  { output, status }: { output: string; status: null | number },
+): CheckResult {
+  const cause = status === tlcExitCode.deadlock ? "a deadlock" : `exit ${String(status)}`;
+
   return {
     isPassed: false,
-    line: `${model}: TLC could not run ${label}`,
+    line: `${model}: TLC stopped the ${label} run with ${cause}`,
     output,
   };
 }
@@ -93,8 +117,8 @@ function getRuleLines(keyword: string, rules: Array<string>) {
 }
 
 // TLC prints a block every `-coverage` interval, so an action reached late reads 0 in the earlier ones
-function findDeadActions(output: string) {
-  const finalCoverage = output.slice(output.lastIndexOf(coverageHeader));
+function readCoverage(output: string) {
+  const finalCoverage = output.slice(output.lastIndexOf(coverageHeader)).replaceAll(propertyCoveragePattern, "");
   const deadActions: Array<string> = [];
   let isInitCovered = false;
 
@@ -104,30 +128,48 @@ function findDeadActions(output: string) {
     deadActions.push(action);
   }
 
-  return { deadActions, isInitCovered };
+  const deadExpressions = readDeadExpressions(finalCoverage);
+
+  return { deadActions, deadExpressions, isInitCovered };
 }
 
-function checkHolds(runDirectory: string, model: string, modelClaims: ModelClaims): CheckResult {
-  const { holds, properties } = modelClaims;
-  const rules = [...holds, ...properties];
-  const { output, verdict } = runTlc(runDirectory, {
-    cfg: ["SPECIFICATION Spec", ...getRuleLines("INVARIANT", holds), ...getRuleLines("PROPERTY", properties)],
-    flags: ["-coverage", "1"],
-    label: "holds",
-    model,
-    module: "spec",
-  });
+// Assumes no TLA+ line runs past 10,000 columns
+function toPosition(line: string | undefined, column: string | undefined): number {
+  return Number(line) * 10_000 + Number(column);
+}
 
-  if (verdict === "error") return getToolError(model, "holds", output);
-  if (verdict === "breaks") {
-    return {
-      isPassed: false,
-      line: `${model}: a rule that should hold breaks`,
-      output,
-    };
+// TLC counts per call site, so a branch one caller can never take reads 0 there while another caller takes it
+// Rows split finer at some call sites than at others, so a zero row inside any evaluated row is live
+function readDeadExpressions(finalCoverage: string): Array<string> {
+  // Array.from rather than iterator helpers, which a tsconfig lib before esnext lacks
+  const rows: Array<ExpressionRow> = Array.from(
+    finalCoverage.matchAll(expressionRowPattern),
+    ([, startLine, startColumn, endLine, endColumn, module = "", count]) => ({
+      count: Number(count),
+      end: toPosition(endLine, endColumn),
+      label: `${module}.tla:${String(startLine)}:${String(startColumn)}`,
+      module,
+      start: toPosition(startLine, startColumn),
+    }),
+  );
+  const liveRows = rows.filter((row) => row.count > 0);
+  const dead = new Set<string>();
+
+  for (const row of rows) {
+    if (row.count > 0) continue;
+
+    const isCovered = liveRows.some(
+      (live) => live.module === row.module && live.start <= row.start && row.end <= live.end,
+    );
+
+    if (!isCovered) dead.add(row.label);
   }
 
-  const { deadActions, isInitCovered } = findDeadActions(output);
+  return [...dead];
+}
+
+function getCoverageFailure(model: string, output: string): CheckResult | undefined {
+  const { deadActions, deadExpressions, isInitCovered } = readCoverage(output);
 
   // Unparsed coverage would otherwise read as every action enabled
   if (!isInitCovered) {
@@ -145,12 +187,76 @@ function checkHolds(runDirectory: string, model: string, modelClaims: ModelClaim
     };
   }
 
+  if (deadExpressions.length > 0) {
+    return {
+      isPassed: false,
+      line: `${model}: never evaluated: ${deadExpressions.join(", ")}`,
+    };
+  }
+
+  return;
+}
+
+function getContractFailure(model: string, contract: string | undefined, output: string): CheckResult | undefined {
+  if (contract === undefined) return;
+
+  const size = contractSizePattern.exec(output)?.[1];
+  const reached = output.match(reachedPattern)?.length ?? 0;
+
+  if (size === undefined) {
+    return {
+      isPassed: false,
+      line: `${model}: ${contract} printed no contract size`,
+      output,
+    };
+  }
+
+  if (reached !== Number(size)) {
+    return {
+      isPassed: false,
+      line: `${model}: ${String(reached)} of the contract's ${size} members reached`,
+    };
+  }
+
+  return;
+}
+
+function getHoldsLine(model: string, { contract, holds, properties }: ModelClaims, output: string) {
+  const rules = [...holds, ...properties];
   const states = finalCountPattern.exec(output)?.[1] ?? "?";
   const holding = rules.length > 0 ? `${rules.join(", ")} hold` : "no rule holds yet";
+  const exact = contract === undefined ? "" : ", every member of the contract reached";
+
+  return `${model}: ${holding} over ${states} states, every action enabled${exact}`;
+}
+
+function checkHolds(runDirectory: string, model: string, modelClaims: ModelClaims): CheckResult {
+  const { contract, holds, properties } = modelClaims;
+  const invariants = contract === undefined ? holds : [...holds, contract];
+  const run = runTlc(runDirectory, {
+    cfg: ["SPECIFICATION Spec", ...getRuleLines("INVARIANT", invariants), ...getRuleLines("PROPERTY", properties)],
+    flags: ["-coverage", "1"],
+    label: "holds",
+    model,
+    module: "spec",
+  });
+
+  if (run.verdict === "error") return getToolError(model, "holds", run);
+  if (run.verdict === "breaks") {
+    return {
+      isPassed: false,
+      line: `${model}: a rule that should hold breaks`,
+      output: run.output,
+    };
+  }
+
+  const failure = getCoverageFailure(model, run.output) ?? getContractFailure(model, contract, run.output);
+
+  if (failure) return failure;
 
   return {
     isPassed: true,
-    line: `${model}: ${holding} over ${states} states, every action enabled`,
+    line: getHoldsLine(model, modelClaims, run.output),
   };
 }
 
@@ -159,7 +265,7 @@ function checkMutant(
   model: string,
   { keyword, mutant, replace, rule }: ModelClaims["mutants"][number] & { keyword: string },
 ): CheckResult {
-  const { output, verdict } = runTlc(runDirectory, {
+  const run = runTlc(runDirectory, {
     cfg: [
       "SPECIFICATION Spec",
       `${keyword} ${rule}`,
@@ -172,8 +278,8 @@ function checkMutant(
     module: "mutants",
   });
 
-  if (verdict === "error") return getToolError(model, `mutant ${mutant}`, output);
-  if (verdict === "holds") {
+  if (run.verdict === "error") return getToolError(model, `mutant ${mutant}`, run);
+  if (run.verdict === "holds") {
     return {
       isPassed: false,
       line: `${model}: mutant ${mutant} leaves ${rule} holding`,
@@ -188,15 +294,15 @@ function checkFinding(
   model: string,
   { isTemporal = false, rule }: ModelClaims["findings"][number],
 ): CheckResult {
-  const { output, verdict } = runTlc(runDirectory, {
+  const run = runTlc(runDirectory, {
     cfg: ["SPECIFICATION Spec", `${isTemporal ? "PROPERTY" : "INVARIANT"} ${rule}`, "CHECK_DEADLOCK FALSE"],
     label: `finding-${rule}`,
     model,
     module: "spec",
   });
 
-  if (verdict === "error") return getToolError(model, `finding ${rule}`, output);
-  if (verdict === "holds") {
+  if (run.verdict === "error") return getToolError(model, `finding ${rule}`, run);
+  if (run.verdict === "holds") {
     return {
       isPassed: false,
       line: `${model}: finding ${rule} now holds; move it to holds`,
@@ -207,15 +313,15 @@ function checkFinding(
 }
 
 function checkWitness(runDirectory: string, model: string): CheckResult {
-  const { output, verdict } = runTlc(runDirectory, {
+  const run = runTlc(runDirectory, {
     cfg: ["SPECIFICATION WitnessSpec", "INVARIANT PathNotReplayed", "CHECK_DEADLOCK FALSE"],
     label: "witness",
     model,
     module: "witness",
   });
 
-  if (verdict === "error") return getToolError(model, "witness", output);
-  if (verdict === "holds") {
+  if (run.verdict === "error") return getToolError(model, "witness", run);
+  if (run.verdict === "holds") {
     return {
       isPassed: false,
       line: `${model}: the witness path is not reachable`,
@@ -227,8 +333,29 @@ function checkWitness(runDirectory: string, model: string): CheckResult {
 
 function* checkModel(runDirectory: string, model: string, modelClaims: ModelClaims | undefined) {
   if (!modelClaims) {
-    yield { isPassed: false, line: `${model}: no entry in claims.ts` };
+    yield { isPassed: false, line: `${model}: no entry in claims` };
     return;
+  }
+
+  if (!existsSync(path.join(modelsDirectory, model, "spec.tla"))) {
+    yield {
+      isPassed: false,
+      line: `${model}: claims names a model with no spec.tla`,
+    };
+    return;
+  }
+
+  // TypeOK only bounds the variables, so a mutant of it would test TLC rather than the model
+  // A state predicate listed as a property is checked on Init alone, and only a mutant shows that
+  const unmutatedRules = [...modelClaims.holds, ...modelClaims.properties].filter(
+    (rule) => rule !== "TypeOK" && modelClaims.mutants.every((mutant) => mutant.rule !== rule),
+  );
+
+  if (unmutatedRules.length > 0) {
+    yield {
+      isPassed: false,
+      line: `${model}: no mutant shows these can break: ${unmutatedRules.join(", ")}`,
+    };
   }
 
   yield checkHolds(runDirectory, model, modelClaims);
@@ -274,9 +401,10 @@ function reportModel(runDirectory: string, model: string, modelClaims: ModelClai
 }
 
 const claimsByModel = new Map<string, ModelClaims>(Object.entries(claims));
-const models = readdirSync(modelsDirectory, { withFileTypes: true })
+const modelDirectories = readdirSync(modelsDirectory, { withFileTypes: true })
   .filter((entry) => entry.isDirectory())
   .map((entry) => entry.name);
+const models = [...new Set([...modelDirectories, ...claimsByModel.keys()])];
 
 // Compose reuses any image carrying the tag, so a changed Dockerfile only lands through a build
 const build = spawnSync("docker", [...composeArguments, "build", "-q"], {

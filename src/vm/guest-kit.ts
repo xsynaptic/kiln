@@ -42,6 +42,7 @@ function guestContractsDir(clonePath: string): string {
   return path.posix.join(guestKitDir(clonePath), "contracts");
 }
 
+// fallow-ignore-next-line test-only-export -- The tests stage the gate the way a slot gets it, without building a whole kit
 export function copyKilnGate(dir: string): void {
   for (const file of kilnGateFiles) {
     cpSync(path.join(import.meta.dirname, "..", "run", file), path.join(dir, file));

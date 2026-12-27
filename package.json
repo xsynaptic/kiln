@@ -1,9 +1,11 @@
 {
   "name": "@xsynaptic/kiln",
   "version": "0.2.0",
-  "description": "An agent harness that runs Claude Code in sandboxed VM slots and lands the work as reviewed pull requests",
+  "description": "Agent harness that runs Claude Code in disposable Colima VMs and lands each task as a reviewed, gated pull request",
   "keywords": [
     "agents",
+    "ai-agents",
+    "agent-harness",
     "claude-code",
     "sandbox",
     "colima",
@@ -76,7 +78,7 @@
     "eslint": "^10.14.0",
     "eslint-plugin-perfectionist": "^5.13.0",
     "eslint-plugin-unicorn": "^78.0.0",
-    "fallow": "~3.39.0",
+    "fallow": "^4.0.1",
     "knip": "^6.44.1",
     "lefthook": "^2.2.2",
     "oxlint": "^1.91.0",

@@ -1,4 +1,6 @@
 export interface ModelClaims {
+  // An invariant that prints `<<"reached", member>>` the first time a state reaches each member; an `ASSUME` in the spec prints `<<"contract", size>>`
+  contract?: string;
   findings: Array<{ isTemporal?: boolean; rule: string }>;
   holds: Array<string>;
   mutants: Array<{ mutant: string; replace: string; rule: string }>;
